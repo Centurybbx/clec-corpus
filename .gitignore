@@ -4,6 +4,11 @@ raw/
 *.jsonl
 *.tar.zst
 
+# Incremental ingestion caches and scheduler state (never commit)
+snapshots/
+state/
+.ingest-state/
+
 # Python
 __pycache__/
 *.py[cod]

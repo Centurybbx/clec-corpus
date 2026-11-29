@@ -30,10 +30,17 @@ clec-corpus/
 │   ├── hallucination.py       # Whisper 幻觉门禁
 │   ├── chunk.py               # 400–600 字自然语义切段 + 时间戳
 │   ├── schema.py              # 语料契约校验
-│   ├── build_corpus.py        # CLI 总入口
+│   ├── build_corpus.py        # CLI 总入口（支持 --overlay-dir）
 │   ├── audit_corpus.py        # 独立审计
 │   └── publish_manifest.py    # GitHub Release 清单（SHA-256、下载地址）
-└── tests/                     # 清洗、去重、幻觉、切段、契约、回归测试
+├── ingest/                    # 增量抓取调度器（check / pull）
+│   ├── cli.py                 # python3 -m ingest 入口
+│   ├── state.py               # 极简调度状态，不建第二份档案库
+│   ├── http.py                # 可注入 fetcher；429 抛 RateLimitError
+│   └── sources/               # clectw / clec-md / clec168 / cfnavi / podcast / manual
+├── snapshots/                 # gitignored：增量抓取的可写 overlay
+├── state/                     # gitignored：调度状态（ingest-state.json）
+└── tests/                     # 清洗、去重、幻觉、切段、契约、回归、增量测试
 ```
 
 ## 复现命令
@@ -64,6 +71,38 @@ python3 -m venv .venv
 .venv/bin/python -m pytest -q
 ```
 
+## 增量抓取与 overlay 构建
+
+`collection/` 始终只读；新抓取内容写入 `snapshots/`，目录层级与 `collection/`
+完全一致。调度状态只保存时间戳、重试队列、clec-md 基线与 clectw 回填游标，
+不复制任何档案索引。
+
+```bash
+# 只检查新内容，不下载正文
+python3 -m ingest check --source clectw --json
+
+# 抓取新内容到 snapshots/（429 时自动保存重试队列后停止）
+python3 -m ingest pull --clectw-pages 5 --backfill-limit 10
+
+# 用 base + overlay 构建；pack_version 自动递增为 YYYY-MM-DD.N
+python3 -m etl.build_corpus \
+  --source-dir ../collection \
+  --overlay-dir snapshots \
+  --out-dir dist
+
+# 生成带增量摘要的发布清单（--tag 默认 corpus-<pack_version>）
+python3 -m etl.publish_manifest \
+  --archive dist/corpus.tar.zst \
+  --meta dist/meta.json \
+  --previous-manifest dist/previous/manifest.json \
+  --out dist/manifest.json
+```
+
+`meta.json` 会记录 `pack_version` 与（有日期时）`latest_date`；`manifest.json`
+仅在提供相应信息时追加 `latest_date`、`summary`、`delta` 三个可选字段。
+显式 `--pack-version` 不得与上一版重复；`corpus-*` tag 必须与
+`meta.pack_version` 一致，避免 release、清单与包版本漂移。
+
 ## 打包与发布数据包（GitHub Releases）
 
 Rust 引擎把 `dist/corpus.jsonl` 编译为检索索引并顺带打包语料；`etl.publish_manifest`
@@ -73,17 +112,21 @@ Rust 引擎把 `dist/corpus.jsonl` 编译为检索索引并顺带打包语料；
 ```bash
 cd /Users/century/Vibing/clec/clec-corpus
 
-# 1) 清洗语料，产出 dist/corpus.jsonl 与 dist/meta.json
-python3 -m etl.build_corpus --source-dir /Users/century/Vibing/clec/collection --out-dir dist
+# 1) 清洗语料（合并只读 collection 与增量 snapshots），产出 dist/corpus.jsonl 与 dist/meta.json
+python3 -m etl.build_corpus \
+  --source-dir /Users/century/Vibing/clec/collection \
+  --overlay-dir snapshots \
+  --out-dir dist
 
 # 2) 编译索引并打包语料，产出 dist/index/ 与 dist/corpus.tar.zst
 ../clec-cli/target/release/clec build --input dist/corpus.jsonl --meta dist/meta.json --synonyms config/synonyms.json --output dist/index --pack-zst dist/corpus.tar.zst
 
-# 3) 生成发布清单，产出 dist/manifest.json（sha256 / size_bytes / archive_url）
-python3 -m etl.publish_manifest --archive dist/corpus.tar.zst --meta dist/meta.json --tag corpus-$(date +%Y-%m-%d) --out dist/manifest.json
+# 3) 生成发布清单，产出 dist/manifest.json（tag 默认 corpus-<pack_version>）
+python3 -m etl.publish_manifest --archive dist/corpus.tar.zst --meta dist/meta.json --out dist/manifest.json
 
 # 4) 创建 GitHub Release，上传压缩包与清单
-gh release create corpus-$(date +%Y-%m-%d) dist/corpus.tar.zst dist/manifest.json --title "..." --notes "..."
+PACK_VERSION=$(python3 -c 'import json;print(json.load(open("dist/meta.json"))["pack_version"])')
+gh release create "corpus-$PACK_VERSION" dist/corpus.tar.zst dist/manifest.json --title "..." --notes "..."
 ```
 
 `manifest.json` 固定包含 `schema_version`（必须为 2）、`pack_name`、`pack_version`、
