@@ -176,7 +176,8 @@ gh release create "corpus-$PACK_VERSION" dist/corpus.tar.zst dist/manifest.json 
 | 来源 | 处理 | kind / quality |
 | --- | --- | --- |
 | `sources/drive/text/` | 剥捕获头/来源引用/URL；同 kind 去重 | `doc` / `1` |
-| `text/local/` | 讲义正常清洗；6 份表格只保留表头+关键汇总 | `doc` / `1` |
+| `text/local/` | 讲义正常清洗；表格只保留表头+关键汇总 | `doc` / `1` |
+| `snapshots/text/local/pcloud-*` | pCloud 公开教学资料；PDF/PPTX/DOCX/EPUB/XLSX 提取文本，图片跳过 | `doc` / `1` |
 | `sources/clec-md/knowledge/` | 清 frontmatter/导航链接；qa 分类为问答 | `qa`/`2` 或 `summary`/`3` |
 | `sources/clec-md/posts/` | 博客正文 | `doc` / `1` |
 | `sources/drive/archive-transcripts/` | 每组只取 SRT；TXT/MD 全部丢弃 | `transcript` / `2` |
@@ -190,6 +191,8 @@ gh release create "corpus-$PACK_VERSION" dist/corpus.tar.zst dist/manifest.json 
 
 `ep-00176`、`ep-00260`、`ep-00295` 是长视频 `ep-` 系列中被判定为严重 Whisper 幻觉的三集，整部作品（含摘要、Drive SRT、cfnavi 对应页）全部跳过，并写入
 `meta.json.known_gaps`。注意 `short-00176`、`short-00260`、`short-00295` 是编号相同但内容完全不同的短篇，属于正常作品。
+
+pCloud 公开分享目录（`u.pcloud.link/publink/show?code=kZMnsU5Z40xmWvQkcy5XmJsTEzSqs4VUmuPX`）于 2026-12-03 全量纳入 107 个文件：104 个可提取文本，3 张图片跳过；与 `text/local` 重复的旧简报、书籍由同作品版本选择与 MinHash 去重合并。该来源没有逐文件下载 URL，`origin_url` 留空，按本地离线文档处理。
 
 ## 实地探查后对规格假设的修正
 
@@ -226,27 +229,27 @@ clectw 纯文本逐字稿会被同作品同类型合并。正文内容没有丢�
 
 ## 最近一次真实验收（全量）
 
-语料包：`2026-12-03.1`（`built_at` 为 `2026-12-03T04:48:39Z`，截至 2026-12-02）。
+语料包：`2026-12-03.2`（`built_at` 为 `2026-12-03T05:23:09Z`，截至 2026-12-02）。
 
-- 原始文件读取：7,935 个；原始字符：121,737,973
-- 去重前文档：7,890；去重后：5,475；段落：51,842
-- 作品数：2,904；来源数：5,463
-- 类型：`doc` 11,823 / `transcript` 28,279 / `qa` 594 / `summary` 11,146
-- 质量：q1 11,823 / q2 28,767 / q3 11,146 / q4 106
-- 模板正则命中：95 / 51,842 = 0.1832%（阈值 < 0.5%；含制式页尾/播客/社交链接）
+- 原始文件读取：8,039 个；原始字符：134,978,340
+- 去重前文档：7,983；去重后：5,508；段落：52,680
+- 作品数：2,929；来源数：5,496
+- 类型：`doc` 12,661 / `transcript` 28,279 / `qa` 594 / `summary` 11,146
+- 质量：q1 12,661 / q2 28,767 / q3 11,146 / q4 106
+- 模板正则命中：105 / 52,680 = 0.1993%（阈值 < 0.5%；含制式页尾/播客/社交链接）
 - `ep-00176/00260/00295` 泄露：0；真实 Drive 槽位 `00269/00221/00300`：0；内容指纹：0；`known_gaps` 完整
 - `ep-02xxx` 伪年份作品：0（修复前 10 个作品 / 2,978 段）
 - `date == 2026-11-06` 采集日污染：0（修复前 1,918 段 / 87 作品）
 - Drive 同组 TXT/SRT/MD 重复：0
 - 同源 `(start_sec, end_sec)` 重复：0；同源时间戳重叠：0（修复前 5,461 段重复区间）
 - 跨 `work_id` 完全相同 `body`：0
-- `docs_with_zero_passages`：0 / 5,475
+- `docs_with_zero_passages`：0 / 5,508
 - 同 `work_id` 同时含 `transcript` + `summary`：2,174（阈值 ≥ 2,000）
 - clec168 纯视频介绍页入正文：0
-- 100–900 字段落：51,839 / 51,842 = 99.99%（阈值 ≥ 95%）
-- 多版本书籍淘汰：17 个旧/重复版本；跨 work 完全重复段落删除：1,011
+- 100–900 字段落：52,677 / 52,680 = 99.99%（阈值 ≥ 95%）
+- 多版本书籍淘汰：28 个旧/重复版本；跨 work 完全重复段落删除：1,014
 - 全量 `license_mode=full`
-- `origin_url` 覆盖：50,586 / 51,842 = 97.58%（`podcast_asr`、`clec_md` 均 100%）
+- `origin_url` 覆盖：46,938 / 52,680 = 89.10%（pCloud 本地文档无逐文件 URL，按离线文档处理；`podcast_asr`、`clec_md` 均 100%）
 - 单元测试：115 passed
 
 完整报告见 `dist/etl-audit.md`（不提交 Git）。
