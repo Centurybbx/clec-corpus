@@ -743,6 +743,19 @@ class Builder:
     # -- local text ------------------------------------------------------
 
     def read_local_text(self) -> None:
+        origin_map: dict[str, str] = {}
+        origin_file = self.view.resolve("text/local/origin-map.json")
+        if origin_file is not None:
+            try:
+                payload = json.loads(read_text(origin_file))
+            except json.JSONDecodeError:
+                payload = {}
+            if isinstance(payload, dict):
+                origin_map = {
+                    str(key): str(value)
+                    for key, value in payload.items()
+                    if isinstance(value, str) and value.strip()
+                }
         for path in self.view.list_files("text/local", "*.txt", recursive=True):
             raw = read_text(path)
             is_spreadsheet = path.name.lower().endswith((".xlsx.txt", ".xls.txt"))
@@ -765,6 +778,7 @@ class Builder:
                 work_id = infer_work_id(
                     title, stem_set=self.clectw.stems, fallback=fallback
                 )
+            origin_url = origin_map.get(self.view.relative(path), "")
             doc = make_doc(
                 work_id=work_id,
                 source_id=f"local_{safe_slug(path.parent.name)}_{safe_slug(path.stem)}",
@@ -775,6 +789,7 @@ class Builder:
                 source_path=path,
                 source_dir=self.view,
                 date_value=clean.first_date(title),
+                origin_url=origin_url,
                 rules=cleaned.rules,
                 raw_before=raw,
             )

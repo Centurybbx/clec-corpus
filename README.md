@@ -192,7 +192,7 @@ gh release create "corpus-$PACK_VERSION" dist/corpus.tar.zst dist/manifest.json 
 `ep-00176`、`ep-00260`、`ep-00295` 是长视频 `ep-` 系列中被判定为严重 Whisper 幻觉的三集，整部作品（含摘要、Drive SRT、cfnavi 对应页）全部跳过，并写入
 `meta.json.known_gaps`。注意 `short-00176`、`short-00260`、`short-00295` 是编号相同但内容完全不同的短篇，属于正常作品。
 
-pCloud 公开分享目录（`u.pcloud.link/publink/show?code=kZMnsU5Z40xmWvQkcy5XmJsTEzSqs4VUmuPX`）于 2026-12-03 全量纳入 107 个文件：104 个可提取文本，3 张图片跳过；与 `text/local` 重复的旧简报、书籍由同作品版本选择与 MinHash 去重合并。该来源没有逐文件下载 URL，`origin_url` 留空，按本地离线文档处理。
+pCloud 公开分享目录（`u.pcloud.link/publink/show?code=kZMnsU5Z40xmWvQkcy5XmJsTEzSqs4VUmuPX`）于 2026-12-03 全量纳入 107 个文件：104 个可提取文本，3 张图片跳过；与 `text/local` 重复的旧简报、书籍由同作品版本选择与 MinHash 去重合并。该来源没有逐文件稳定 URL，`snapshots/text/local/origin-map.json` 将所有 pCloud 文档的 `origin_url` 指向该分享目录，文件身份由标题与 pCloud `fileid` 清单对应。
 
 ## 实地探查后对规格假设的修正
 
@@ -229,7 +229,7 @@ clectw 纯文本逐字稿会被同作品同类型合并。正文内容没有丢�
 
 ## 最近一次真实验收（全量）
 
-语料包：`2026-12-03.2`（`built_at` 为 `2026-12-03T05:23:09Z`，截至 2026-12-02）。
+语料包：`2026-12-03.3`（`built_at` 为 `2026-12-03T05:35:21Z`，截至 2026-12-02）。
 
 - 原始文件读取：8,039 个；原始字符：134,978,340
 - 去重前文档：7,983；去重后：5,508；段落：52,680
@@ -249,7 +249,7 @@ clectw 纯文本逐字稿会被同作品同类型合并。正文内容没有丢�
 - 100–900 字段落：52,677 / 52,680 = 99.99%（阈值 ≥ 95%）
 - 多版本书籍淘汰：28 个旧/重复版本；跨 work 完全重复段落删除：1,014
 - 全量 `license_mode=full`
-- `origin_url` 覆盖：46,938 / 52,680 = 89.10%（pCloud 本地文档无逐文件 URL，按离线文档处理；`podcast_asr`、`clec_md` 均 100%）
+- `origin_url` 覆盖：51,545 / 52,680 = 97.85%（pCloud 文档统一指向分享目录；`podcast_asr`、`clec_md` 均 100%）
 - 单元测试：115 passed
 
 完整报告见 `dist/etl-audit.md`（不提交 Git）。

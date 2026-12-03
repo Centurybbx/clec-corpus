@@ -291,6 +291,9 @@ def test_overlay_local_text_and_asr_readers(tmp_path):
     (overlay / "text/local/講義.txt").write_text(
         "新版本地講義內容，討論退休現金流。" * 10, encoding="utf-8"
     )
+    (overlay / "text/local/origin-map.json").write_text(
+        '{"text/local/講義.txt": "https://example.com/share/abc"}', encoding="utf-8"
+    )
 
     def srt(text: str) -> str:
         blocks = []
@@ -320,6 +323,7 @@ def test_overlay_local_text_and_asr_readers(tmp_path):
     assert "新版 ASR 逐字稿" in asr["text"]
     assert "舊版 ASR 逐字稿" not in asr["text"]
     assert local["source_path"] == "text/local/講義.txt"
+    assert local["origin_url"] == "https://example.com/share/abc"
     assert asr["source_path"] == "transcripts/local-asr/work/audio.srt"
 
 
