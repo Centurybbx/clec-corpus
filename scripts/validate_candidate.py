@@ -55,6 +55,31 @@ def is_newer(candidate: str, current: str) -> bool:
     return version_key(candidate) > version_key(current)
 
 
+def select_staging_candidate(tags, latest_version: str):
+    """Pick the newest ``handoff-<version>`` staging tag newer than *latest_version*.
+
+    Returns ``(pack_version, tag)`` or ``None`` when no staging release is
+    newer than the currently published pack (the no-update case).
+    """
+    latest_key = version_key(latest_version)
+    best = None
+    for tag in tags or []:
+        if not isinstance(tag, str) or not tag.startswith("handoff-"):
+            continue
+        version = tag[len("handoff-"):]
+        try:
+            key = version_key(version)
+        except ValidationError:
+            continue
+        if key <= latest_key:
+            continue
+        if best is None or key > best[0]:
+            best = (key, version, tag)
+    if best is None:
+        return None
+    return best[1], best[2]
+
+
 def load_manifest(path: Path) -> dict:
     if not path.is_file():
         raise ValidationError(f"manifest not found: {path}")

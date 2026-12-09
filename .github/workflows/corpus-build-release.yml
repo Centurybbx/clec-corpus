@@ -1,16 +1,20 @@
 name: Validate and publish CLEC corpus pack
 
-# Unattended release flow:
+# Unattended release flow (no paid storage, no extra secrets):
 #   1. An authorized builder (outside GitHub Actions) uploads a prebuilt
-#      corpus.tar.zst + manifest.json pair to the S3-compatible handoff
-#      bucket under <HANDOFF_PREFIX><pack_version>/.
-#   2. The validate job (contents: read) downloads the newest candidate,
+#      corpus.tar.zst + manifest.json pair as a staging draft release
+#      tagged handoff-<pack_version> in this same repository:
+#        gh release create handoff-<version> --draft \
+#          --title "handoff <version> (staging)" corpus.tar.zst manifest.json
+#   2. The validate job (contents: read) finds the newest handoff-* staging
+#      release newer than the latest published pack, downloads its assets,
 #      verifies size/SHA-256/archive safety and runs pinned-CLI search/read
 #      checks for EP54 (talk-00054) and historical content (ep-00587).
-#      No update in the bucket -> exit 0 without publishing anything.
-#   3. The publish job (contents: write, the only write job) creates a
-#      draft release, uploads the two assets, publishes it as latest, then
-#      re-downloads the public assets and re-validates them.
+#      No newer staging release -> exit 0 without publishing anything.
+#   3. The publish job (contents: write, the only write job) creates the
+#      final draft release corpus-<version>, uploads the two assets,
+#      publishes it as latest, re-downloads and re-validates the public
+#      assets, then deletes the staging release.
 # Actions never fetches clectw.com (GitHub runners get 403 there) and never
 # uses a personal token; only the built-in GITHUB_TOKEN is used.
 
@@ -43,116 +47,61 @@ concurrency:
   group: corpus-${{ github.event_name == 'pull_request' && github.ref || 'production' }}
   cancel-in-progress: false
 
-env:
-  HANDOFF_BUCKET: ${{ vars.HANDOFF_BUCKET }}
-  HANDOFF_PREFIX: ${{ vars.HANDOFF_PREFIX || 'clec-corpus/' }}
-  HANDOFF_ENDPOINT_URL: ${{ vars.HANDOFF_ENDPOINT_URL }}
-  HANDOFF_REGION: ${{ vars.HANDOFF_REGION || 'auto' }}
-
 jobs:
   validate:
     name: Validate handoff candidate
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:
-      configured: ${{ steps.guard.outputs.configured }}
       ready: ${{ steps.discover.outputs.ready }}
       pack_version: ${{ steps.discover.outputs.pack_version }}
+      staging_tag: ${{ steps.discover.outputs.staging_tag }}
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
 
-      - name: Check handoff configuration
-        id: guard
-        env:
-          HANDOFF_ACCESS_KEY_ID: ${{ secrets.HANDOFF_ACCESS_KEY_ID }}
-          HANDOFF_SECRET_ACCESS_KEY: ${{ secrets.HANDOFF_SECRET_ACCESS_KEY }}
-        run: |
-          if [ -z "$HANDOFF_BUCKET" ] || [ -z "$HANDOFF_ACCESS_KEY_ID" ] || [ -z "$HANDOFF_SECRET_ACCESS_KEY" ]; then
-            if [ "${{ github.event_name }}" = "pull_request" ]; then
-              echo "::warning::Handoff bucket is not configured (vars.HANDOFF_BUCKET / secrets.HANDOFF_*); skipping candidate discovery on this PR."
-              echo "configured=false" >> "$GITHUB_OUTPUT"
-              echo "ready=false" >> "$GITHUB_OUTPUT"
-            else
-              echo "::error::Handoff bucket is not configured. Set vars.HANDOFF_BUCKET (and optionally HANDOFF_PREFIX/HANDOFF_ENDPOINT_URL/HANDOFF_REGION) and secrets.HANDOFF_ACCESS_KEY_ID/HANDOFF_SECRET_ACCESS_KEY on this repository only. See README '无人值守发布（云端交接）'."
-              exit 1
-            fi
-          else
-            echo "configured=true" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Discover newest handoff candidate
+      - name: Discover newest staging candidate
         id: discover
-        if: steps.guard.outputs.configured == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          HANDOFF_ACCESS_KEY_ID: ${{ secrets.HANDOFF_ACCESS_KEY_ID }}
-          HANDOFF_SECRET_ACCESS_KEY: ${{ secrets.HANDOFF_SECRET_ACCESS_KEY }}
         run: |
           set -euo pipefail
-          export AWS_ACCESS_KEY_ID="$HANDOFF_ACCESS_KEY_ID"
-          export AWS_SECRET_ACCESS_KEY="$HANDOFF_SECRET_ACCESS_KEY"
-          export AWS_DEFAULT_REGION="$HANDOFF_REGION"
-          endpoint_args=()
-          if [ -n "$HANDOFF_ENDPOINT_URL" ]; then endpoint_args=(--endpoint-url "$HANDOFF_ENDPOINT_URL"); fi
           latest_tag=$(gh release view --json tagName --jq .tagName)
           latest=$(printf '%s' "$latest_tag" | sed 's/^corpus-//')
           echo "latest published pack: $latest ($latest_tag)"
-          aws s3api list-objects-v2 "${endpoint_args[@]}" --bucket "$HANDOFF_BUCKET" --prefix "$HANDOFF_PREFIX" --output json > listing.json
+          gh api "repos/$GH_REPO/releases?per_page=100" --jq '.[].tag_name' > all-tags.txt
           python3 - "$latest" <<'PY' >> "$GITHUB_OUTPUT"
-          import json, sys
+          import sys
           sys.path.insert(0, ".")
-          from scripts.validate_candidate import version_key
+          from scripts.validate_candidate import select_staging_candidate
           latest = sys.argv[1]
-          prefix = __import__("os").environ["HANDOFF_PREFIX"]
-          try:
-              keys = [c["Key"] for c in json.load(open("listing.json")).get("Contents") or []]
-          except Exception:
-              keys = []
-          candidates = []
-          for key in keys:
-              if not key.endswith("/manifest.json"):
-                  continue
-              version = key[len(prefix):].split("/")[0]
-              try:
-                  candidates.append((version_key(version), version, key))
-              except Exception:
-                  continue
-          if not candidates:
+          tags = [line.strip() for line in open("all-tags.txt") if line.strip()]
+          selected = select_staging_candidate(tags, latest)
+          if selected is None:
               print("ready=false")
               print("pack_version=")
-              sys.stderr.write("::notice::No candidate manifest under handoff prefix; nothing to do.\n")
-              raise SystemExit(0)
-          candidates.sort()
-          _, version, key = candidates[-1]
-          if version_key(version) <= version_key(latest):
-              print("ready=false")
-              print("pack_version=")
-              sys.stderr.write(f"::notice::Newest handoff candidate {version} is not newer than published {latest}; no update, exiting.\n")
-              raise SystemExit(0)
-          print("ready=true")
-          print(f"pack_version={version}")
-          print(f"candidate_manifest_key={key}")
+              print("staging_tag=")
+              sys.stderr.write(f"::notice::No handoff staging release newer than {latest}; no update, exiting.\n")
+          else:
+              version, tag = selected
+              print("ready=true")
+              print(f"pack_version={version}")
+              print(f"staging_tag={tag}")
           PY
 
-      - name: Download candidate pack from handoff
+      - name: Download candidate pack from staging release
         if: steps.discover.outputs.ready == 'true'
         env:
-          HANDOFF_ACCESS_KEY_ID: ${{ secrets.HANDOFF_ACCESS_KEY_ID }}
-          HANDOFF_SECRET_ACCESS_KEY: ${{ secrets.HANDOFF_SECRET_ACCESS_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          export AWS_ACCESS_KEY_ID="$HANDOFF_ACCESS_KEY_ID"
-          export AWS_SECRET_ACCESS_KEY="$HANDOFF_SECRET_ACCESS_KEY"
-          export AWS_DEFAULT_REGION="$HANDOFF_REGION"
-          endpoint_args=()
-          if [ -n "$HANDOFF_ENDPOINT_URL" ]; then endpoint_args=(--endpoint-url "$HANDOFF_ENDPOINT_URL"); fi
+          staging_tag="${{ steps.discover.outputs.staging_tag }}"
           version="${{ steps.discover.outputs.pack_version }}"
           mkdir -p candidate
-          aws s3 cp "${endpoint_args[@]}" "s3://$HANDOFF_BUCKET/$HANDOFF_PREFIX$version/manifest.json" candidate/manifest.json
-          aws s3 cp "${endpoint_args[@]}" "s3://$HANDOFF_BUCKET/$HANDOFF_PREFIX$version/corpus.tar.zst" candidate/corpus.tar.zst
+          gh release download "$staging_tag" -D candidate --pattern corpus.tar.zst --pattern manifest.json
           manifest_version=$(jq -er .pack_version candidate/manifest.json)
           test "$manifest_version" = "$version"
           python3 - <<'PY'
@@ -169,7 +118,7 @@ jobs:
               lines.append(
                   f"Previous: {delta.get('previous_version')} "
                   f"(works {delta.get('works', 0):+d}, passages {delta.get('passages', 0):+d})"
-              )
+                )
           lines.append("")
           lines.append("Validated in GitHub Actions (contents: read) before publishing: manifest schema, archive size and SHA-256, archive member safety, `clec stats`, and CLI search/read for EP54 (talk-00054) and historical content (ep-00587). Re-downloaded from the public release URL and re-validated after publishing.")
           open("candidate/notes.md", "w", encoding="utf-8").write("\n".join(lines) + "\n")
@@ -276,3 +225,21 @@ jobs:
           cmp pack/manifest.json downloaded/manifest.json
           python3 scripts/validate_candidate.py --clec ./clec --pack-dir downloaded --work-dir downloaded-unpacked
           echo "::notice::Public re-download validated for $TAG (size, SHA-256, stats, EP54 + historical search/read)."
+
+      - name: Delete staging release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          staging_tag="${{ needs.validate.outputs.staging_tag }}"
+          if [ -z "$staging_tag" ]; then
+            echo "No staging release to delete."
+            exit 0
+          fi
+          id=$(gh api "repos/$GH_REPO/releases/tags/$staging_tag" --jq .id)
+          if gh api -X DELETE "repos/$GH_REPO/releases/$id"; then
+            echo "::notice::Deleted staging release $staging_tag"
+          else
+            echo "::warning::Failed to delete staging release $staging_tag; delete it manually."
+          fi

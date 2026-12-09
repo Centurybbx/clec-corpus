@@ -16,6 +16,7 @@ from scripts.validate_candidate import (
     check_member,
     is_newer,
     load_manifest,
+    select_staging_candidate,
     validate_pack,
     verify_archive,
     version_key,
@@ -100,6 +101,27 @@ def test_check_member_rejects_unsafe_paths(name):
 def test_check_member_rejects_links():
     with pytest.raises(ValidationError):
         check_member(_member("index/link", type=tarfile.SYMTYPE))
+
+
+def test_select_staging_candidate_picks_newest_newer_tag():
+    tags = [
+        "corpus-2026-12-06.1",
+        "handoff-2026-12-09.1",
+        "handoff-2026-12-09.10",
+        "handoff-2026-12-03.3",
+        "handoff-notaversion",
+        "unrelated",
+    ]
+    assert select_staging_candidate(tags, "2026-12-06.1") == (
+        "2026-12-09.10",
+        "handoff-2026-12-09.10",
+    )
+
+
+def test_select_staging_candidate_none_when_no_update():
+    assert select_staging_candidate([], "2026-12-06.1") is None
+    assert select_staging_candidate(["handoff-2026-12-06.1"], "2026-12-06.1") is None
+    assert select_staging_candidate(["handoff-2026-12-03.3"], "2026-12-06.1") is None
 
 
 def test_cli_checks_cover_ep54_and_historical_work():

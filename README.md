@@ -136,34 +136,34 @@ gh release create "corpus-$PACK_VERSION" dist/corpus.tar.zst dist/manifest.json 
 重复传 `--mirror <URL>` 追加镜像。压缩包或 meta 缺失、JSON 非法、`schema_version`
 不是 2 时，命令以非零码退出并打印明确错误。
 
-## 无人值守发布（云端交接）
+## 无人值守发布（同仓库草稿交接，零付费）
 
-构建在 GitHub Actions 之外完成（构建者把已构建的两个文件放进桶），发布全程在
-Actions 内用临时 `GITHUB_TOKEN` 完成，不用个人 Token、不抓 clectw（runner 出口会
-被 403）、压缩包不进 Git：
+构建在 GitHub Actions 之外完成，发布全程在 Actions 内用临时 `GITHUB_TOKEN`
+完成，不用个人 Token、不抓 clectw（runner 出口会被 403）、压缩包不进 Git，
+也不需要任何付费存储或额外密钥——交接通道就是本仓库的一个暂存草稿 Release：
 
-1. 构建者上传 `s3://<HANDOFF_BUCKET>/<HANDOFF_PREFIX><pack_version>/corpus.tar.zst`
-   与同目录的 `manifest.json`（`pack_version` 必须与目录名一致）。
-2. `validate` job（`contents: read`）取桶里最新候选，校验版本格式、字节数、
-   SHA-256、归档成员安全，再用固定版 `clec` CLI 搜索并读回 EP54
-   （`talk-00054`，查询「資產配置」）与旧内容（`ep-00587`，查询「質押」）；
-   桶里没有比当前最新 Release 更新的包时输出 `ready=false` 并直接成功退出。
+1. 构建者把已构建的两个文件上传为草稿 Release（tag 必须为
+   `handoff-<pack_version>`，与清单内 `pack_version` 一致）：
+
+   ```bash
+   gh release create "handoff-$PACK_VERSION" --draft \
+     --title "handoff $PACK_VERSION (staging)" \
+     dist/corpus.tar.zst dist/manifest.json
+   ```
+
+2. `validate` job（`contents: read`）取最新的 `handoff-*` 暂存草稿，校验版本
+   格式、字节数、SHA-256、归档成员安全，再用固定版 `clec` CLI 搜索并读回
+   EP54（`talk-00054`，查询「資產配置」）与旧内容（`ep-00587`，查询「質押」）；
+   没有比当前最新 Release 更新的暂存包时输出 `ready=false` 并直接成功退出。
 3. `publish` job（仅此 job 有 `contents: write`）复核清单与
    `delta.previous_version` 连续性后建 `corpus-<version>` 草稿、上传两个附件、
-   公开发布为 Latest，最后从公开地址重新下载并全量复验。tag 已存在或版本
-   不连续时拒绝发布，不覆盖。
+   公开发布为 Latest，从公开地址重新下载并全量复验，最后自动删除暂存草稿。
+   tag 已存在或版本不连续时拒绝发布，不覆盖。
 
 触发：每天定时检查、推到 main 改动 workflow/验证脚本时、以及手动
 `workflow_dispatch`。手动运行默认 `mode=validate`（只验证、不发布，首次接通时
-先跑这个测试）；`mode=publish` 才在验证通过且有新包时发布。桶未配置时，
-定时/手动运行会明确报错退出（PR 上只警告跳过），不会假装成功。
-
-仓库配置（仅 `Centurybbx/clec-corpus`：Settings → Secrets and variables →
-Actions）：Variables 必填 `HANDOFF_BUCKET`，可选 `HANDOFF_PREFIX`
-（默认 `clec-corpus/`）、`HANDOFF_ENDPOINT_URL`（R2/MinIO 填，AWS S3 留空）、
-`HANDOFF_REGION`（默认 `auto`，R2 用 `auto`，S3 填实际区域）；Secrets
-`HANDOFF_ACCESS_KEY_ID`、`HANDOFF_SECRET_ACCESS_KEY` 只授予该桶该 prefix 的
-`ListBucket` + `GetObject` 只读权限，Actions 没有写桶权限。
+先跑这个测试）；`mode=publish` 才在验证通过且有新包时发布。仓库不需要配置
+任何 Secrets/Variables。
 
 ## 跨仓库契约
 
