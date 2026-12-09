@@ -238,7 +238,11 @@ jobs:
             echo "No staging release to delete."
             exit 0
           fi
-          id=$(gh api "repos/$GH_REPO/releases?per_page=100" --jq --arg tag "$staging_tag" '.[] | select(.tag_name == $tag) | .id')
+          id=$(gh api "repos/$GH_REPO/releases?per_page=100" | jq -r --arg tag "$staging_tag" '.[] | select(.tag_name == $tag) | .id')
+          if [ -z "$id" ] || [ "$id" = "null" ]; then
+            echo "::warning::Staging release $staging_tag not found; nothing to delete."
+            exit 0
+          fi
           if gh api -X DELETE "repos/$GH_REPO/releases/$id"; then
             echo "::notice::Deleted staging release $staging_tag"
           else
