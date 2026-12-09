@@ -1,0 +1,66 @@
+name: CLEC corpus release smoke test
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/corpus-release-smoke.yml
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Download and validate pinned release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          cli=https://github.com/Centurybbx/clec-cli/releases/download/v0.1.0
+          pack=https://github.com/Centurybbx/clec-corpus/releases/download/corpus-2026-12-06.1
+          for file in SHA256SUMS.txt clec-x86_64-unknown-linux-gnu.tar.gz; do
+            curl --fail --silent --show-error --location --retry 2 "$cli/$file" -o "$file"
+          done
+          grep -E ' [*]?clec-x86_64-unknown-linux-gnu\.tar\.gz$' SHA256SUMS.txt | sha256sum --check -
+          tar -xzf clec-x86_64-unknown-linux-gnu.tar.gz -- clec
+          for file in manifest.json corpus.tar.zst; do
+            curl --fail --silent --show-error --location --retry 2 "$pack/$file" -o "$file"
+          done
+          python3 - <<'PY'
+          import hashlib, json, pathlib
+          m = json.loads(pathlib.Path('manifest.json').read_text())
+          p = pathlib.Path('corpus.tar.zst')
+          assert m['schema_version'] == 2 and m['pack_version'] == '2026-12-06.1'
+          assert p.stat().st_size == m['size_bytes']
+          with p.open('rb') as f:
+              assert hashlib.file_digest(f, 'sha256').hexdigest() == m['sha256']
+          PY
+          tar --zstd -tvf corpus.tar.zst | awk '$1 !~ /^[-d]/ {exit 1}'
+          tar --zstd -tf corpus.tar.zst | awk '$0 !~ /^index\// || $0 ~ /(^|\/)\.\.(\/|$)/ {exit 1}'
+          mkdir unpacked
+          tar --zstd --no-same-owner --no-same-permissions -xf corpus.tar.zst -C unpacked
+      - name: Verify stats and an indexed passage
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CLEC_INDEX_DIR="$PWD/unpacked/index"
+          ./clec stats --json > stats.json
+          ./clec search '質押' --work ep-00587 --limit 1 --json > hit.json
+          id=$(python3 -c 'import json; print(json.load(open("hit.json"))["hits"][0]["doc_id"])')
+          ./clec read "$id" --context 0 --json > passage.json
+          python3 - <<'PY'
+          import json
+          def load(name):
+              with open(name) as f: return json.load(f)
+          manifest, stats = load('manifest.json'), load('stats.json')
+          assert stats['pack_version'] == manifest['pack_version']
+          assert stats['counts'] == manifest['counts']
+          hit = load('hit.json')['hits'][0]
+          p = load('passage.json')['passages'][0]['passage']
+          assert p['body']
+          assert p['work_id'] == 'ep-00587'
+          assert p['origin_url'] == 'https://clectw.com/ep/ep-00587'
+          assert all(p[key] == hit[key] for key in ('doc_id', 'work_id', 'origin_url'))
+          PY
