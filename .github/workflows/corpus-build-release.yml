@@ -1,0 +1,94 @@
+name: Build and publish CLEC corpus
+
+on:
+  pull_request:
+    paths: ['.github/workflows/corpus-build-release.yml', 'scripts/build_release.py', 'tools/index-export/**']
+  push:
+    branches: [main]
+    paths: ['.github/workflows/corpus-build-release.yml', 'scripts/build_release.py', 'tools/index-export/**']
+  schedule:
+    - cron: '0 1 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: corpus-${{ github.event_name == 'pull_request' && github.ref || 'production' }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      ready: ${{ steps.check.outputs.ready }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Compile index reader
+        run: rustup run stable cargo build --locked --manifest-path tools/index-export/Cargo.toml
+      - name: Validate ETL
+        run: |
+          python3 -m pip install -r requirements-dev.txt
+          python3 -m pytest -q
+      - name: Get pinned CLI
+        run: |
+          set -euo pipefail
+          cli=https://github.com/Centurybbx/clec-cli/releases/download/v0.1.0
+          for f in SHA256SUMS.txt clec-x86_64-unknown-linux-gnu.tar.gz; do
+            curl -fsSL --retry 2 --max-time 120 "$cli/$f" -o "$f"
+          done
+          grep -E ' [*]?clec-x86_64-unknown-linux-gnu\.tar\.gz$' SHA256SUMS.txt | sha256sum -c -
+          tar -xzf clec-x86_64-unknown-linux-gnu.tar.gz -- clec
+      - name: Build and validate candidate
+        env:
+          MODE: ${{ github.event_name == 'pull_request' && 'test' || 'production' }}
+        run: python3 -m scripts.build_release ./clec tools/index-export/target/debug/clec-export "$MODE"
+      - name: Check whether there is a release
+        id: check
+        run: |
+          if test -s release-work/dist/manifest.json; then
+            echo ready=true >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: steps.check.outputs.ready == 'true'
+        with:
+          name: corpus
+          path: release-work/dist/
+          if-no-files-found: error
+
+  publish:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && needs.build.outputs.ready == 'true'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: corpus
+      - name: Verify archive, publish draft, and verify public assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TARGET: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          version=$(jq -er '.pack_version | select(test("^[0-9]{4}-[0-9]{2}-[0-9]{2}[.][0-9]+$"))' manifest.json)
+          tag="corpus-$version"
+          digest=$(jq -er '.sha256 | select(test("^[a-f0-9]{64}$"))' manifest.json)
+          printf '%s  corpus.tar.zst\n' "$digest" | sha256sum -c -
+          test "$(wc -c < corpus.tar.zst)" -eq "$(jq -er .size_bytes manifest.json)"
+          expected=$(jq -er .delta.previous_version manifest.json)
+          test "$(gh release view --json tagName --jq .tagName)" = "corpus-$expected"
+          gh release create "$tag" --draft --target "$TARGET" --title "clec corpus $version" --notes-file notes.md
+          gh release upload "$tag" corpus.tar.zst manifest.json
+          gh release view "$tag" --json assets --jq '.assets[].name' | sort | diff - <(printf 'corpus.tar.zst\nmanifest.json\n')
+          gh release edit "$tag" --draft=false --latest
+          mkdir downloaded
+          gh release download "$tag" -D downloaded --pattern corpus.tar.zst --pattern manifest.json
+          cmp manifest.json downloaded/manifest.json
+          (cd downloaded; printf '%s  corpus.tar.zst\n' "$digest" | sha256sum -c -)
