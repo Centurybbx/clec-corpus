@@ -1,14 +1,40 @@
-name: Build and publish CLEC corpus
+name: Validate and publish CLEC corpus pack
+
+# Unattended release flow:
+#   1. An authorized builder (outside GitHub Actions) uploads a prebuilt
+#      corpus.tar.zst + manifest.json pair to the S3-compatible handoff
+#      bucket under <HANDOFF_PREFIX><pack_version>/.
+#   2. The validate job (contents: read) downloads the newest candidate,
+#      verifies size/SHA-256/archive safety and runs pinned-CLI search/read
+#      checks for EP54 (talk-00054) and historical content (ep-00587).
+#      No update in the bucket -> exit 0 without publishing anything.
+#   3. The publish job (contents: write, the only write job) creates a
+#      draft release, uploads the two assets, publishes it as latest, then
+#      re-downloads the public assets and re-validates them.
+# Actions never fetches clectw.com (GitHub runners get 403 there) and never
+# uses a personal token; only the built-in GITHUB_TOKEN is used.
 
 on:
   pull_request:
-    paths: ['.github/workflows/corpus-build-release.yml', 'scripts/build_release.py', 'tools/index-export/**']
+    paths:
+      - .github/workflows/corpus-build-release.yml
+      - scripts/validate_candidate.py
+      - tests/test_validate_candidate.py
   push:
     branches: [main]
-    paths: ['.github/workflows/corpus-build-release.yml', 'scripts/build_release.py', 'tools/index-export/**']
+    paths:
+      - .github/workflows/corpus-build-release.yml
+      - scripts/validate_candidate.py
   schedule:
     - cron: '0 1 * * *'
   workflow_dispatch:
+    inputs:
+      mode:
+        description: 'validate = check only, never publish; publish = validate, then publish if a newer pack exists'
+        type: choice
+        options: [validate, publish]
+        default: validate
+        required: true
 
 permissions:
   contents: read
@@ -17,23 +43,140 @@ concurrency:
   group: corpus-${{ github.event_name == 'pull_request' && github.ref || 'production' }}
   cancel-in-progress: false
 
+env:
+  HANDOFF_BUCKET: ${{ vars.HANDOFF_BUCKET }}
+  HANDOFF_PREFIX: ${{ vars.HANDOFF_PREFIX || 'clec-corpus/' }}
+  HANDOFF_ENDPOINT_URL: ${{ vars.HANDOFF_ENDPOINT_URL }}
+  HANDOFF_REGION: ${{ vars.HANDOFF_REGION || 'auto' }}
+
 jobs:
-  build:
+  validate:
+    name: Validate handoff candidate
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 15
     outputs:
-      ready: ${{ steps.check.outputs.ready }}
+      configured: ${{ steps.guard.outputs.configured }}
+      ready: ${{ steps.discover.outputs.ready }}
+      pack_version: ${{ steps.discover.outputs.pack_version }}
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - name: Compile index reader
-        run: rustup run stable cargo build --locked --manifest-path tools/index-export/Cargo.toml
-      - name: Validate ETL
+
+      - name: Check handoff configuration
+        id: guard
+        env:
+          HANDOFF_ACCESS_KEY_ID: ${{ secrets.HANDOFF_ACCESS_KEY_ID }}
+          HANDOFF_SECRET_ACCESS_KEY: ${{ secrets.HANDOFF_SECRET_ACCESS_KEY }}
         run: |
-          python3 -m pip install -r requirements-dev.txt
-          python3 -m pytest -q
+          if [ -z "$HANDOFF_BUCKET" ] || [ -z "$HANDOFF_ACCESS_KEY_ID" ] || [ -z "$HANDOFF_SECRET_ACCESS_KEY" ]; then
+            if [ "${{ github.event_name }}" = "pull_request" ]; then
+              echo "::warning::Handoff bucket is not configured (vars.HANDOFF_BUCKET / secrets.HANDOFF_*); skipping candidate discovery on this PR."
+              echo "configured=false" >> "$GITHUB_OUTPUT"
+              echo "ready=false" >> "$GITHUB_OUTPUT"
+            else
+              echo "::error::Handoff bucket is not configured. Set vars.HANDOFF_BUCKET (and optionally HANDOFF_PREFIX/HANDOFF_ENDPOINT_URL/HANDOFF_REGION) and secrets.HANDOFF_ACCESS_KEY_ID/HANDOFF_SECRET_ACCESS_KEY on this repository only. See README '无人值守发布（云端交接）'."
+              exit 1
+            fi
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Discover newest handoff candidate
+        id: discover
+        if: steps.guard.outputs.configured == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          HANDOFF_ACCESS_KEY_ID: ${{ secrets.HANDOFF_ACCESS_KEY_ID }}
+          HANDOFF_SECRET_ACCESS_KEY: ${{ secrets.HANDOFF_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          export AWS_ACCESS_KEY_ID="$HANDOFF_ACCESS_KEY_ID"
+          export AWS_SECRET_ACCESS_KEY="$HANDOFF_SECRET_ACCESS_KEY"
+          export AWS_DEFAULT_REGION="$HANDOFF_REGION"
+          endpoint_args=()
+          if [ -n "$HANDOFF_ENDPOINT_URL" ]; then endpoint_args=(--endpoint-url "$HANDOFF_ENDPOINT_URL"); fi
+          latest_tag=$(gh release view --json tagName --jq .tagName)
+          latest=$(printf '%s' "$latest_tag" | sed 's/^corpus-//')
+          echo "latest published pack: $latest ($latest_tag)"
+          aws s3api list-objects-v2 "${endpoint_args[@]}" --bucket "$HANDOFF_BUCKET" --prefix "$HANDOFF_PREFIX" --output json > listing.json
+          python3 - "$latest" <<'PY' >> "$GITHUB_OUTPUT"
+          import json, sys
+          sys.path.insert(0, ".")
+          from scripts.validate_candidate import version_key
+          latest = sys.argv[1]
+          prefix = __import__("os").environ["HANDOFF_PREFIX"]
+          try:
+              keys = [c["Key"] for c in json.load(open("listing.json")).get("Contents") or []]
+          except Exception:
+              keys = []
+          candidates = []
+          for key in keys:
+              if not key.endswith("/manifest.json"):
+                  continue
+              version = key[len(prefix):].split("/")[0]
+              try:
+                  candidates.append((version_key(version), version, key))
+              except Exception:
+                  continue
+          if not candidates:
+              print("ready=false")
+              print("pack_version=")
+              sys.stderr.write("::notice::No candidate manifest under handoff prefix; nothing to do.\n")
+              raise SystemExit(0)
+          candidates.sort()
+          _, version, key = candidates[-1]
+          if version_key(version) <= version_key(latest):
+              print("ready=false")
+              print("pack_version=")
+              sys.stderr.write(f"::notice::Newest handoff candidate {version} is not newer than published {latest}; no update, exiting.\n")
+              raise SystemExit(0)
+          print("ready=true")
+          print(f"pack_version={version}")
+          print(f"candidate_manifest_key={key}")
+          PY
+
+      - name: Download candidate pack from handoff
+        if: steps.discover.outputs.ready == 'true'
+        env:
+          HANDOFF_ACCESS_KEY_ID: ${{ secrets.HANDOFF_ACCESS_KEY_ID }}
+          HANDOFF_SECRET_ACCESS_KEY: ${{ secrets.HANDOFF_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          export AWS_ACCESS_KEY_ID="$HANDOFF_ACCESS_KEY_ID"
+          export AWS_SECRET_ACCESS_KEY="$HANDOFF_SECRET_ACCESS_KEY"
+          export AWS_DEFAULT_REGION="$HANDOFF_REGION"
+          endpoint_args=()
+          if [ -n "$HANDOFF_ENDPOINT_URL" ]; then endpoint_args=(--endpoint-url "$HANDOFF_ENDPOINT_URL"); fi
+          version="${{ steps.discover.outputs.pack_version }}"
+          mkdir -p candidate
+          aws s3 cp "${endpoint_args[@]}" "s3://$HANDOFF_BUCKET/$HANDOFF_PREFIX$version/manifest.json" candidate/manifest.json
+          aws s3 cp "${endpoint_args[@]}" "s3://$HANDOFF_BUCKET/$HANDOFF_PREFIX$version/corpus.tar.zst" candidate/corpus.tar.zst
+          manifest_version=$(jq -er .pack_version candidate/manifest.json)
+          test "$manifest_version" = "$version"
+          python3 - <<'PY'
+          import json
+          m = json.load(open("candidate/manifest.json"))
+          delta = m.get("delta") or {}
+          summary = m.get("summary") or ""
+          lines = [f"CLEC corpus {m['pack_version']}"]
+          if summary:
+              lines.append("")
+              lines.append(summary)
+          if delta:
+              lines.append("")
+              lines.append(
+                  f"Previous: {delta.get('previous_version')} "
+                  f"(works {delta.get('works', 0):+d}, passages {delta.get('passages', 0):+d})"
+              )
+          lines.append("")
+          lines.append("Validated in GitHub Actions (contents: read) before publishing: manifest schema, archive size and SHA-256, archive member safety, `clec stats`, and CLI search/read for EP54 (talk-00054) and historical content (ep-00587). Re-downloaded from the public release URL and re-validated after publishing.")
+          open("candidate/notes.md", "w", encoding="utf-8").write("\n".join(lines) + "\n")
+          PY
+
       - name: Get pinned CLI
+        if: steps.discover.outputs.ready == 'true'
         run: |
           set -euo pipefail
           cli=https://github.com/Centurybbx/clec-cli/releases/download/v0.1.0
@@ -42,53 +185,94 @@ jobs:
           done
           grep -E ' [*]?clec-x86_64-unknown-linux-gnu\.tar\.gz$' SHA256SUMS.txt | sha256sum -c -
           tar -xzf clec-x86_64-unknown-linux-gnu.tar.gz -- clec
-      - name: Build and validate candidate
-        env:
-          MODE: ${{ github.event_name == 'pull_request' && 'test' || 'production' }}
-        run: python3 -m scripts.build_release ./clec tools/index-export/target/debug/clec-export "$MODE"
-      - name: Check whether there is a release
-        id: check
+
+      - name: Validate candidate (version, size, SHA-256, CLI search/read)
+        if: steps.discover.outputs.ready == 'true'
         run: |
-          if test -s release-work/dist/manifest.json; then
-            echo ready=true >> "$GITHUB_OUTPUT"
-          fi
+          set -euo pipefail
+          command -v zstd >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq zstd)
+          python3 scripts/validate_candidate.py --clec ./clec --pack-dir candidate --work-dir unpacked
+
       - uses: actions/upload-artifact@v4
-        if: steps.check.outputs.ready == 'true'
+        if: steps.discover.outputs.ready == 'true'
         with:
-          name: corpus
-          path: release-work/dist/
+          name: corpus-pack
+          path: candidate/
           if-no-files-found: error
 
   publish:
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && needs.build.outputs.ready == 'true'
-    needs: build
+    name: "Publish GitHub Release (contents: write)"
+    needs: validate
+    if: >-
+      ${{ needs.validate.outputs.ready == 'true' &&
+          github.ref == 'refs/heads/main' &&
+          (github.event_name == 'schedule' || github.event_name == 'push' ||
+           (github.event_name == 'workflow_dispatch' && inputs.mode == 'publish')) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
       - uses: actions/download-artifact@v4
         with:
-          name: corpus
-      - name: Verify archive, publish draft, and verify public assets
+          name: corpus-pack
+          path: pack
+
+      - name: Re-verify pack and release continuity
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TARGET: ${{ github.sha }}
         run: |
           set -euo pipefail
-          version=$(jq -er '.pack_version | select(test("^[0-9]{4}-[0-9]{2}-[0-9]{2}[.][0-9]+$"))' manifest.json)
+          command -v zstd >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq zstd)
+          python3 scripts/validate_candidate.py --pack-dir pack --manifest-only
+          version=$(jq -er .pack_version pack/manifest.json)
           tag="corpus-$version"
-          digest=$(jq -er '.sha256 | select(test("^[a-f0-9]{64}$"))' manifest.json)
-          printf '%s  corpus.tar.zst\n' "$digest" | sha256sum -c -
-          test "$(wc -c < corpus.tar.zst)" -eq "$(jq -er .size_bytes manifest.json)"
-          expected=$(jq -er .delta.previous_version manifest.json)
-          test "$(gh release view --json tagName --jq .tagName)" = "corpus-$expected"
-          gh release create "$tag" --draft --target "$TARGET" --title "clec corpus $version" --notes-file notes.md
-          gh release upload "$tag" corpus.tar.zst manifest.json
-          gh release view "$tag" --json assets --jq '.assets[].name' | sort | diff - <(printf 'corpus.tar.zst\nmanifest.json\n')
-          gh release edit "$tag" --draft=false --latest
-          mkdir downloaded
-          gh release download "$tag" -D downloaded --pattern corpus.tar.zst --pattern manifest.json
-          cmp manifest.json downloaded/manifest.json
-          (cd downloaded; printf '%s  corpus.tar.zst\n' "$digest" | sha256sum -c -)
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "::error::Release $tag already exists; refusing to overwrite."
+            exit 1
+          fi
+          latest_tag=$(gh release view --json tagName --jq .tagName)
+          expected=$(jq -er .delta.previous_version pack/manifest.json)
+          if [ "$(printf '%s' "$latest_tag" | sed 's/^corpus-//')" != "$expected" ]; then
+            echo "::error::Manifest delta.previous_version=$expected but latest published release is $latest_tag; refusing to publish out of order."
+            exit 1
+          fi
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Create draft, upload assets, publish as latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" --draft --target "${{ github.sha }}" --title "clec corpus $VERSION" --notes-file pack/notes.md
+          gh release upload "$TAG" pack/corpus.tar.zst pack/manifest.json
+          gh release view "$TAG" --json assets --jq '.assets[].name' | sort | diff - <(printf 'corpus.tar.zst\nmanifest.json\n')
+          archive_size=$(gh release view "$TAG" --json assets --jq '.assets[] | select(.name=="corpus.tar.zst") | .size')
+          test "$archive_size" = "$(jq -er .size_bytes pack/manifest.json)"
+          gh release edit "$TAG" --draft=false --latest
+          echo "::notice::Published https://github.com/${{ github.repository }}/releases/tag/$TAG"
+
+      - name: Get pinned CLI and re-validate public assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cli=https://github.com/Centurybbx/clec-cli/releases/download/v0.1.0
+          for f in SHA256SUMS.txt clec-x86_64-unknown-linux-gnu.tar.gz; do
+            curl -fsSL --retry 2 --max-time 120 "$cli/$f" -o "$f"
+          done
+          grep -E ' [*]?clec-x86_64-unknown-linux-gnu\.tar\.gz$' SHA256SUMS.txt | sha256sum -c -
+          tar -xzf clec-x86_64-unknown-linux-gnu.tar.gz -- clec
+          mkdir -p downloaded
+          gh release download "$TAG" -D downloaded --pattern corpus.tar.zst --pattern manifest.json
+          cmp pack/manifest.json downloaded/manifest.json
+          python3 scripts/validate_candidate.py --clec ./clec --pack-dir downloaded --work-dir downloaded-unpacked
+          echo "::notice::Public re-download validated for $TAG (size, SHA-256, stats, EP54 + historical search/read)."
