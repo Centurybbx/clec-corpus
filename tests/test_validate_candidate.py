@@ -147,6 +147,37 @@ def test_validate_pack_manifest_only(tmp_path: Path):
         validate_pack(tmp_path, cli=False)
 
 
+def test_validate_pack_resolves_relative_clec_path(tmp_path: Path, monkeypatch):
+    # Regression: --clec ./clec must run even though Path("./clec") -> "clec".
+    import scripts.validate_candidate as vc
+
+    archive_bytes = b"x"
+    (tmp_path / "corpus.tar.zst").write_bytes(archive_bytes)
+    manifest = _manifest(
+        sha256=hashlib.sha256(archive_bytes).hexdigest(),
+        size_bytes=len(archive_bytes),
+    )
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    seen = {}
+
+    def fake_unpack(archive, dest):
+        seen["dest"] = dest
+        return dest / "index"
+
+    def fake_check(clec_arg, index_dir, manifest_arg):
+        seen["clec"] = clec_arg
+
+    monkeypatch.setattr(vc, "unpack_archive", fake_unpack)
+    monkeypatch.setattr(vc, "check_cli", fake_check)
+    fake_clec = tmp_path / "clec"
+    fake_clec.write_text("#!/bin/sh\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    summary = vc.validate_pack(tmp_path, clec=Path("./clec"), cli=True)
+    assert summary["cli_checked"] is True
+    assert seen["clec"] == fake_clec.resolve()
+    assert seen["clec"].is_absolute()
+
+
 def test_load_manifest_missing(tmp_path: Path):
     with pytest.raises(ValidationError):
         load_manifest(tmp_path / "manifest.json")

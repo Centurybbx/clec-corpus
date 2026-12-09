@@ -242,7 +242,12 @@ def validate_pack(
     if cli:
         if clec is None:
             raise ValidationError("a clec binary is required for CLI checks")
-        dest = work_dir or (pack_dir / "unpacked")
+        # Resolve to an absolute path: Path("./clec") stringifies to "clec",
+        # which env(1) would look up in PATH instead of the working directory.
+        clec = clec.expanduser().resolve()
+        if not clec.is_file():
+            raise ValidationError(f"clec binary not found: {clec}")
+        dest = (work_dir or (pack_dir / "unpacked")).resolve()
         index_dir = unpack_archive(archive, dest)
         check_cli(clec, index_dir, manifest)
         summary["cli_checked"] = True
