@@ -2,9 +2,10 @@ name: Validate and publish CLEC corpus pack
 
 # Unattended release flow (no paid storage, no extra secrets):
 #   1. An authorized builder (outside GitHub Actions) uploads a prebuilt
-#      corpus.tar.zst + manifest.json pair as a staging draft release
-#      tagged handoff-<pack_version> in this same repository:
-#        gh release create handoff-<version> --draft \
+#      corpus.tar.zst + manifest.json pair as a staging prerelease tagged
+#      handoff-<pack_version> in this same repository (a prerelease, not a
+#      draft: the read-only GITHUB_TOKEN cannot see draft releases):
+#        gh release create handoff-<version> --prerelease --target main \
 #          --title "handoff <version> (staging)" corpus.tar.zst manifest.json
 #   2. The validate job (contents: read) finds the newest handoff-* staging
 #      release newer than the latest published pack, downloads its assets,
@@ -237,7 +238,7 @@ jobs:
             echo "No staging release to delete."
             exit 0
           fi
-          id=$(gh api "repos/$GH_REPO/releases/tags/$staging_tag" --jq .id)
+          id=$(gh api "repos/$GH_REPO/releases?per_page=100" --jq --arg tag "$staging_tag" '.[] | select(.tag_name == $tag) | .id')
           if gh api -X DELETE "repos/$GH_REPO/releases/$id"; then
             echo "::notice::Deleted staging release $staging_tag"
           else
